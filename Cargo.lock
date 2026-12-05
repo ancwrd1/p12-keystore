@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "p12-keystore"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "cbc",
@@ -512,6 +512,7 @@ dependencies = [
  "der",
  "pbkdf2",
  "scrypt",
+ "sha1",
  "sha2",
  "spki",
 ]

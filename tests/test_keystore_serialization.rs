@@ -6,6 +6,8 @@ const PBES1_TRUSTSTORE: &[u8] = include_bytes!("../tests/assets/pbes1-truststore
 const PBES2_TRUSTSTORE: &[u8] = include_bytes!("../tests/assets/pbes2-truststore.p12");
 const PFX_TRUSTSTORE: &[u8] = include_bytes!("../tests/assets/pfx-ed25519.pfx");
 const CLEAR_TWOCERT: &[u8] = include_bytes!("../tests/assets/clear_twocert.p12");
+// From pyca/cryptography vectors (cert-key-aes256cbc.p12): PBKDF2 params omit the PRF, defaulting to HMAC-SHA1
+const PBES2_DEFAULT_PRF_KEYSTORE: &[u8] = include_bytes!("../tests/assets/pbes2-default-prf-keystore.p12");
 
 const PASSWORD: &str = "changeit";
 const ITERATIONS: u32 = 1000;
@@ -59,6 +61,16 @@ fn test_parse_pbes1_truststore() {
 #[test]
 fn test_parse_pbes2_truststore() {
     common_read_test(PBES2_TRUSTSTORE);
+}
+
+#[test]
+fn test_parse_pbes2_default_prf_keystore() {
+    let keystore =
+        KeyStore::from_pkcs12(PBES2_DEFAULT_PRF_KEYSTORE, "cryptography", Pkcs12ImportPolicy::Strict).unwrap();
+
+    let (_, key_chain) = keystore.private_key_chain().expect("private key chain must be present");
+    assert!(!key_chain.key().as_der().is_empty());
+    assert_eq!(1, key_chain.certs().len());
 }
 
 #[test]
