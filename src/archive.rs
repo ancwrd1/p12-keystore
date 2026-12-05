@@ -4,7 +4,13 @@ use pkcs12::{
     pfx::{Pfx, Version},
 };
 
-use crate::{Certificate, LocalKeyId, PrivateKey, Result, codec, error::Error, oid, secret::Secret};
+use crate::{
+    Certificate, LocalKeyId, PrivateKey, Result,
+    codec::{self, Password},
+    error::Error,
+    oid,
+    secret::Secret,
+};
 
 /// A decoded private key bag, before certificate linking or alias assignment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +71,20 @@ impl Pkcs12Archive {
     /// Verifies the MAC when present and decrypts supported encrypted bags.
     /// No alias mapping, deduplication, certificate linking, or trust filtering
     /// is performed. MAC-less archives are accepted, as by [`crate::KeyStore`].
+    ///
+    /// RFC 7292 encodes an empty password as a two-byte NULL terminator. Some
+    /// producers (for example OpenSSL with no password) use a zero-length
+    /// password instead. When `password` is empty and the archive cannot be
+    /// decoded with the RFC form, the zero-length form is tried once, as OpenSSL
+    /// and Java do. Non-empty passwords are not affected.
     pub fn from_pkcs12(data: &[u8], password: &str) -> Result<Self> {
+        match Self::decode(data, Password::Text(password)) {
+            Err(err) if password.is_empty() => Self::decode(data, Password::ZeroLength).map_err(|_| err),
+            result => result,
+        }
+    }
+
+    fn decode(data: &[u8], password: Password<'_>) -> Result<Self> {
         let pfx = Pfx::from_der(data)?;
         if pfx.version != Version::V3 {
             return Err(Error::InvalidVersion);

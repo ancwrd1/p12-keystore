@@ -8,6 +8,9 @@ const PFX_TRUSTSTORE: &[u8] = include_bytes!("../tests/assets/pfx-ed25519.pfx");
 const CLEAR_TWOCERT: &[u8] = include_bytes!("../tests/assets/clear_twocert.p12");
 // From pyca/cryptography vectors (cert-key-aes256cbc.p12): PBKDF2 params omit the PRF, defaulting to HMAC-SHA1
 const PBES2_DEFAULT_PRF_KEYSTORE: &[u8] = include_bytes!("../tests/assets/pbes2-default-prf-keystore.p12");
+// From pyca/cryptography vectors (no-password.p12): MAC and RC2-40/3DES bags keyed with a zero-length
+// password instead of the RFC 7292 two-byte NULL terminator, as OpenSSL does for a NULL password
+const ZERO_LENGTH_PASSWORD_KEYSTORE: &[u8] = include_bytes!("../tests/assets/zero-length-password.p12");
 
 const PASSWORD: &str = "changeit";
 const ITERATIONS: u32 = 1000;
@@ -227,4 +230,27 @@ fn test_write_pbes2_truststore() {
         MacAlgorithm::HmacSha256,
         ITERATIONS,
     );
+}
+
+#[cfg(feature = "pbes1")]
+#[test]
+fn test_zero_length_empty_password() {
+    let keystore = KeyStore::from_pkcs12(ZERO_LENGTH_PASSWORD_KEYSTORE, "", Pkcs12ImportPolicy::Strict).unwrap();
+    let (_, chain) = keystore.private_key_chain().unwrap();
+    assert_eq!(chain.certs().len(), 1);
+
+    assert!(KeyStore::from_pkcs12(ZERO_LENGTH_PASSWORD_KEYSTORE, "x", Pkcs12ImportPolicy::Strict).is_err());
+
+    let mut tampered = ZERO_LENGTH_PASSWORD_KEYSTORE.to_vec();
+    let last = tampered.len() - 1;
+    tampered[last - 20] ^= 1;
+    assert!(KeyStore::from_pkcs12(&tampered, "", Pkcs12ImportPolicy::Strict).is_err());
+}
+
+#[test]
+fn test_rfc_empty_password_round_trip() {
+    let keystore = KeyStore::from_pkcs12(PBES2_KEYSTORE, PASSWORD, Pkcs12ImportPolicy::Strict).unwrap();
+    let data = keystore.writer("").write().unwrap();
+    let keystore = KeyStore::from_pkcs12(&data, "", Pkcs12ImportPolicy::Strict).unwrap();
+    assert!(keystore.private_key_chain().is_some());
 }

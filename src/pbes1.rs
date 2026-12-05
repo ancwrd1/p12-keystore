@@ -8,7 +8,7 @@ use pkcs12::kdf;
 use rc2::Rc2;
 use sha1::Sha1;
 
-use crate::{Result, error::Error, oid};
+use crate::{Result, codec::Password, error::Error, oid};
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum PbeMode {
@@ -33,19 +33,13 @@ impl<'a> Pbes1<'a> {
         }
     }
 
-    fn cbc<T>(&self, data: &[u8], password: &str, size: usize) -> Result<Vec<u8>>
+    fn cbc<T>(&self, data: &[u8], password: Password<'_>, size: usize) -> Result<Vec<u8>>
     where
         T: KeyInit + BlockCipherDecrypt + BlockCipherEncrypt,
     {
-        let key = kdf::derive_key_utf8::<Sha1>(
-            password,
-            self.salt,
-            kdf::Pkcs12KeyType::EncryptionKey,
-            self.iterations,
-            size,
-        )?;
+        let key = password.derive_key::<Sha1>(self.salt, kdf::Pkcs12KeyType::EncryptionKey, self.iterations, size)?;
 
-        let iv = kdf::derive_key_utf8::<Sha1>(password, self.salt, kdf::Pkcs12KeyType::Iv, self.iterations as _, 8)?;
+        let iv = password.derive_key::<Sha1>(self.salt, kdf::Pkcs12KeyType::Iv, self.iterations, 8)?;
 
         if self.mode == PbeMode::Encrypt {
             let cipher = cbc::Encryptor::<T>::new_from_slices(&key, &iv).map_err(|_| Error::InvalidLength)?;
@@ -58,7 +52,7 @@ impl<'a> Pbes1<'a> {
         }
     }
 
-    pub fn encrypt_decrypt(&self, data: &[u8], password: &str) -> Result<Vec<u8>> {
+    pub fn encrypt_decrypt(&self, data: &[u8], password: Password<'_>) -> Result<Vec<u8>> {
         match self.alg_oid {
             oid::PBE_WITH_SHA_AND3_KEY_TRIPLE_DES_CBC_OID => self.cbc::<TdesEde3>(data, password, 24),
             oid::PBE_WITH_SHA_AND_40BIT_RC2_CBC_OID => self.cbc::<Rc2>(data, password, 5),

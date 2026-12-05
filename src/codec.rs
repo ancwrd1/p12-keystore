@@ -64,11 +64,54 @@ fn scrypt_within_limits(params: &pkcs5::pbes2::ScryptParams) -> bool {
     }
 }
 
+/// A password used to decode a PKCS#12 archive.
+///
+/// RFC 7292 B.1 encodes the password as a BMPString with a two-byte NULL terminator,
+/// so an empty password is `00 00`. Some implementations (OpenSSL with a NULL password)
+/// use a zero-length byte string instead; `ZeroLength` represents that form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Password<'a> {
+    Text(&'a str),
+    ZeroLength,
+}
+
+impl<'a> From<&'a str> for Password<'a> {
+    fn from(password: &'a str) -> Self {
+        Password::Text(password)
+    }
+}
+
+impl Password<'_> {
+    /// Password bytes for PBES2 (PBKDF2/scrypt), which takes the raw UTF-8 octets.
+    pub(crate) fn as_utf8(&self) -> &[u8] {
+        match self {
+            Password::Text(password) => password.as_bytes(),
+            Password::ZeroLength => &[],
+        }
+    }
+
+    /// Derive a key with the PKCS#12 KDF (RFC 7292 Appendix B).
+    pub(crate) fn derive_key<D>(
+        &self,
+        salt: &[u8],
+        id: kdf::Pkcs12KeyType,
+        rounds: i32,
+        key_len: usize,
+    ) -> Result<Vec<u8>>
+    where
+        D: hmac::digest::Digest + hmac::digest::FixedOutputReset + hmac::digest::block_api::BlockSizeUser,
+    {
+        Ok(match self {
+            Password::Text(password) => kdf::derive_key_utf8::<D>(password, salt, id, rounds, key_len)?,
+            Password::ZeroLength => kdf::derive_key::<D>(&[], salt, id, rounds, key_len)?,
+        })
+    }
+}
+
 macro_rules! verify_traditional_mac {
     ($digest:ty, $mac_data:expr, $password:expr, $data:expr) => {{
         let mac_data = $mac_data;
-        let key = kdf::derive_key_utf8::<$digest>(
-            $password,
+        let key = $password.derive_key::<$digest>(
             mac_data.mac_salt.as_bytes(),
             kdf::Pkcs12KeyType::Mac,
             mac_data.iterations,
@@ -97,7 +140,7 @@ macro_rules! compute_traditional_mac {
     }};
 }
 
-pub fn verify_mac(mac_data: &MacData, password: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn verify_mac(mac_data: &MacData, password: Password<'_>, data: &[u8]) -> Result<()> {
     if mac_data.iterations > MAX_MAC_ITERATIONS {
         return Err(Error::InvalidParameters);
     }
@@ -114,7 +157,7 @@ pub fn verify_mac(mac_data: &MacData, password: &str, data: &[u8]) -> Result<()>
     }
 }
 
-pub fn parse_auth_safe(safe: &ContentInfo, password: &str) -> Result<ParsedAuthSafe> {
+pub(crate) fn parse_auth_safe(safe: &ContentInfo, password: Password<'_>) -> Result<ParsedAuthSafe> {
     let data = match safe.content_type {
         oid::CONTENT_TYPE_DATA_OID => OctetString::from_der(&safe.content.to_der()?)?.as_bytes().to_vec(),
         oid::CONTENT_TYPE_ENCRYPTED_DATA_OID => {
@@ -141,7 +184,7 @@ pub fn parse_auth_safe(safe: &ContentInfo, password: &str) -> Result<ParsedAuthS
     parse_bags(SafeContents::from_der(&data)?, password)
 }
 
-fn decrypt(alg: &AlgorithmIdentifierOwned, data: &[u8], password: &str) -> Result<Vec<u8>> {
+fn decrypt(alg: &AlgorithmIdentifierOwned, data: &[u8], password: Password<'_>) -> Result<Vec<u8>> {
     match alg.oid {
         oid::PBES2_OID => {
             let params = alg.parameters.as_ref().ok_or(Error::InvalidParameters)?.to_der()?;
@@ -159,7 +202,7 @@ fn decrypt(alg: &AlgorithmIdentifierOwned, data: &[u8], password: &str) -> Resul
             }
 
             Ok(params
-                .decrypt(password.as_bytes(), data)
+                .decrypt(password.as_utf8(), data)
                 .map_err(|e| Error::Pkcs5Error(format!("{e}")))?)
         }
         #[cfg(feature = "pbes1")]
@@ -211,7 +254,7 @@ fn encrypt(
         EncryptionAlgorithm::PbeWithShaAnd40BitRc4Cbc | EncryptionAlgorithm::PbeWithShaAnd3KeyTripleDesCbc => {
             let salt: [u8; 20] = random();
             let encrypted =
-                Pbes1::new(alg.to_oid(), &salt, iterations, PbeMode::Encrypt).encrypt_decrypt(data, password)?;
+                Pbes1::new(alg.to_oid(), &salt, iterations, PbeMode::Encrypt).encrypt_decrypt(data, password.into())?;
 
             let mut buf = vec![0u8; 64];
             let mut writer = SliceWriter::new(&mut buf);
@@ -249,7 +292,7 @@ fn get_bag_attribute(oid: &ObjectIdentifier, bag: &SafeBag) -> Option<Vec<u8>> {
     }
 }
 
-fn parse_bags(bags: SafeContents, password: &str) -> Result<ParsedAuthSafe> {
+fn parse_bags(bags: SafeContents, password: Password<'_>) -> Result<ParsedAuthSafe> {
     let mut keys = Vec::new();
     let mut certs = Vec::new();
     let mut secrets = Vec::new();
@@ -382,7 +425,7 @@ pub struct SecretBag {
 }
 
 impl SecretBag {
-    pub fn private_key_info(&self, password: &str) -> Result<PrivateKeyInfo> {
+    pub(crate) fn private_key_info(&self, password: Password<'_>) -> Result<PrivateKeyInfo> {
         if let Ok(enc_key) =
             pkcs12::pbe_params::EncryptedPrivateKeyInfo::from_der(self.encrypted_private_key_info.as_bytes())
         {
@@ -617,7 +660,7 @@ mod tests {
         .unwrap();
         bag.bag_attributes = None;
         let bag = SafeBag::from_der(&bag.to_der().unwrap()).unwrap();
-        let parsed = super::parse_bags(vec![bag], "").unwrap();
+        let parsed = super::parse_bags(vec![bag], "".into()).unwrap();
         assert_eq!(parsed.keys.len(), 1);
         assert!(parsed.keys[0].local_key_id.is_none());
         assert_eq!(parsed.keys[0].key.as_der(), chain.key().as_der());
@@ -640,7 +683,7 @@ mod tests {
                 let inner = bag.encrypted_private_key_info.as_bytes();
                 assert_eq!(inner.len(), 157);
 
-                let priv_key = bag.private_key_info(TEST_STORE_PASSWORD).unwrap();
+                let priv_key = bag.private_key_info(TEST_STORE_PASSWORD.into()).unwrap();
                 assert_eq!(BLOWFISH_KEY_OID, priv_key.algorithm.oid);
             }
         };
@@ -653,7 +696,7 @@ mod tests {
         let secret = SecretBag::from_bag_der(der.as_slice());
         assert!(secret.is_ok());
         if let Ok(secret) = secret {
-            let private_key_info = secret.private_key_info(TEST_STORE_PASSWORD);
+            let private_key_info = secret.private_key_info(TEST_STORE_PASSWORD.into());
             match private_key_info {
                 Ok(priv_key_info) => {
                     assert_eq!(BLOWFISH_KEY_OID, priv_key_info.algorithm.oid);
@@ -683,7 +726,7 @@ mod tests {
         let safe_bag = SafeBag::from_der(&der).unwrap();
         let bag = SecretBag::from_bag_der(&safe_bag.bag_value).unwrap();
 
-        let private_key_info = bag.private_key_info(TEST_STORE_PASSWORD).unwrap();
+        let private_key_info = bag.private_key_info(TEST_STORE_PASSWORD.into()).unwrap();
 
         let private_key_value = private_key_info.private_key.as_bytes();
         assert_eq!(secret.key(), private_key_value);
@@ -704,7 +747,7 @@ mod tests {
             MacAlgorithm::HmacSha512_256,
         ] {
             let mac = compute_mac(data, algorithm, 2048, password).expect("compute MAC");
-            verify_mac(&mac, password, data).expect("verify MAC");
+            verify_mac(&mac, password.into(), data).expect("verify MAC");
         }
     }
 
@@ -714,7 +757,7 @@ mod tests {
         let mut mac = compute_mac(data, MacAlgorithm::HmacSha256, 1, TEST_STORE_PASSWORD).unwrap();
         mac.iterations = super::MAX_MAC_ITERATIONS + 1;
 
-        let result = verify_mac(&mac, TEST_STORE_PASSWORD, data);
+        let result = verify_mac(&mac, TEST_STORE_PASSWORD.into(), data);
 
         assert!(matches!(result, Err(Error::InvalidParameters)));
     }
@@ -735,7 +778,7 @@ mod tests {
             parameters: Some(Any::from_der(&params.to_der().unwrap()).unwrap()),
         };
 
-        let result = super::decrypt(&alg_id, b"ciphertext", TEST_STORE_PASSWORD);
+        let result = super::decrypt(&alg_id, b"ciphertext", TEST_STORE_PASSWORD.into());
 
         assert!(matches!(result, Err(Error::InvalidParameters)));
     }
@@ -764,7 +807,7 @@ mod tests {
             scrypt.cost_parameter = (super::MAX_SCRYPT_MEMORY_BYTES / (128 * 8)) + 1;
         });
 
-        let result = super::decrypt(&alg_id, b"ciphertext", TEST_STORE_PASSWORD);
+        let result = super::decrypt(&alg_id, b"ciphertext", TEST_STORE_PASSWORD.into());
 
         assert!(matches!(result, Err(Error::InvalidParameters)));
     }
@@ -778,7 +821,7 @@ mod tests {
             scrypt.block_size = u16::MAX;
         });
 
-        let result = super::decrypt(&alg_id, b"ciphertext", TEST_STORE_PASSWORD);
+        let result = super::decrypt(&alg_id, b"ciphertext", TEST_STORE_PASSWORD.into());
 
         assert!(matches!(result, Err(Error::InvalidParameters)));
     }
@@ -789,7 +832,7 @@ mod tests {
             scrypt.parallelization = super::MAX_SCRYPT_PARALLELISM + 1;
         });
 
-        let result = super::decrypt(&alg_id, b"ciphertext", TEST_STORE_PASSWORD);
+        let result = super::decrypt(&alg_id, b"ciphertext", TEST_STORE_PASSWORD.into());
 
         assert!(matches!(result, Err(Error::InvalidParameters)));
     }
@@ -820,7 +863,7 @@ mod tests {
             parameters: Some(Any::from_der(params).unwrap()),
         };
 
-        let result = super::decrypt(&alg_id, b"ciphertext", TEST_STORE_PASSWORD);
+        let result = super::decrypt(&alg_id, b"ciphertext", TEST_STORE_PASSWORD.into());
 
         assert!(matches!(result, Err(Error::InvalidParameters)));
     }
