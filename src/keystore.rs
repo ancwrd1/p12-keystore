@@ -75,6 +75,8 @@ impl KeyStore {
     /// Parse keystore from PKCS#12 data.
     ///
     /// Imported alias collisions are retained with `#2`, `#3`, etc. suffixes.
+    /// With no friendly name, the alias falls back to the hex of the local key ID.
+    /// For a bag that carried no ID, the fallback alias is `3030` (`0x30 0x30`).
     /// Use [`Pkcs12Archive`] to inspect certificate bags before policy-based
     /// linking and filtering, including duplicates and unrelated certificates.
     pub fn from_pkcs12(data: &[u8], password: &str, policy: Pkcs12ImportPolicy) -> Result<Self> {
@@ -437,5 +439,133 @@ impl Pkcs12Writer<'_, '_> {
         };
 
         Ok(pfx.to_der()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cms::cert::x509::attr::{Attribute, AttributeValue, Attributes};
+    use der::asn1::{BmpString, SetOfVec};
+    use pkcs12::safe_bag::SafeBag;
+
+    use super::*;
+    use crate::{
+        EncryptionAlgorithm, MacAlgorithm, Pkcs12ImportPolicy,
+        oid::FRIENDLY_NAME_OID,
+        secret::{Secret, SecretKeyType::Aes},
+    };
+
+    const PASSWORD: &str = "changeit";
+
+    /// A SecretBag built by the crate's own writer, with its bag attributes
+    /// replaced by a friendlyName alone or removed entirely.
+    fn secret_bag(secret: &Secret, friendly: Option<&str>) -> SafeBag {
+        let bag = codec::secret_to_safe_bag(
+            secret,
+            EncryptionAlgorithm::PbeWithHmacSha256AndAes256,
+            friendly.unwrap_or("unnamed"),
+            1000,
+            PASSWORD,
+        )
+        .unwrap();
+
+        let attrs = friendly.map(|name| {
+            let mut values = SetOfVec::<AttributeValue>::new();
+            values
+                .insert(Any::from_der(&BmpString::from_utf8(name).unwrap().to_der().unwrap()).unwrap())
+                .unwrap();
+            let mut attrs = Attributes::new();
+            attrs
+                .insert(Attribute {
+                    oid: FRIENDLY_NAME_OID,
+                    values,
+                })
+                .unwrap();
+            attrs
+        });
+
+        // Returned without a DER round trip: `SafeBag` stores the [0] wrapper
+        // inside `bag_value` after decoding, so re-encoding a decoded bag
+        // nests the wrapper twice. Bags built here go straight into the file.
+        SafeBag {
+            bag_id: bag.bag_id,
+            bag_value: bag.bag_value,
+            bag_attributes: attrs,
+        }
+    }
+
+    /// A whole PKCS#12 file whose authenticated safe holds exactly these bags,
+    /// assembled the way `Pkcs12Writer::write` assembles one.
+    fn pfx(bags: Vec<SafeBag>) -> Vec<u8> {
+        let safes = vec![codec::key_bags_to_auth_safe(bags).unwrap()];
+        let safe_bags = OctetString::new(safes.to_der().unwrap()).unwrap();
+        let auth_safe = ContentInfo {
+            content_type: oid::CONTENT_TYPE_DATA_OID,
+            content: Any::from_der(&safe_bags.to_der().unwrap()).unwrap(),
+        };
+        let mac_data =
+            codec::compute_mac(auth_safe.content.value(), MacAlgorithm::HmacSha256, 10000, PASSWORD).unwrap();
+        Pfx {
+            version: Version::V3,
+            auth_safe,
+            mac_data: Some(mac_data),
+        }
+        .to_der()
+        .unwrap()
+    }
+
+    fn secrets(store: &KeyStore) -> Vec<(String, Secret)> {
+        store
+            .entries()
+            .map(|(alias, entry)| match entry {
+                KeyStoreEntry::Secret(secret) => (alias.clone(), secret.clone()),
+                other => panic!("unexpected entry {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn from_pkcs12_keeps_a_secret_bag_with_only_a_friendly_name() {
+        let secret = Secret::builder(Aes).with_length(32).build().unwrap();
+        let data = pfx(vec![secret_bag(&secret, Some("myKey"))]);
+
+        let store = KeyStore::from_pkcs12(&data, PASSWORD, Pkcs12ImportPolicy::Strict).unwrap();
+
+        let imported = secrets(&store);
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].0, "myKey");
+        assert_eq!(imported[0].1.key(), secret.key());
+        assert_eq!(imported[0].1.local_key_id.as_ref(), b"00");
+    }
+
+    #[test]
+    fn from_pkcs12_keeps_a_secret_bag_with_no_attributes() {
+        let secret = Secret::builder(Aes).with_length(32).build().unwrap();
+        let data = pfx(vec![secret_bag(&secret, None)]);
+
+        let store = KeyStore::from_pkcs12(&data, PASSWORD, Pkcs12ImportPolicy::Strict).unwrap();
+
+        let imported = secrets(&store);
+        assert_eq!(imported.len(), 1);
+        // No friendlyName: the alias is the marker id in hex.
+        assert_eq!(imported[0].0, "3030");
+        assert_eq!(imported[0].1.key(), secret.key());
+        assert_eq!(imported[0].1.local_key_id.as_ref(), b"00");
+    }
+
+    #[test]
+    fn two_secret_bags_without_attributes_are_both_imported() {
+        let first = Secret::builder(Aes).with_length(32).build().unwrap();
+        let second = Secret::builder(Aes).with_length(16).build().unwrap();
+        let data = pfx(vec![secret_bag(&first, None), secret_bag(&second, None)]);
+
+        let store = KeyStore::from_pkcs12(&data, PASSWORD, Pkcs12ImportPolicy::Strict).unwrap();
+
+        let imported = secrets(&store);
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0].0, "3030");
+        assert_eq!(imported[1].0, "3030#2");
+        assert_eq!(imported[0].1.key(), first.key());
+        assert_eq!(imported[1].1.key(), second.key());
     }
 }

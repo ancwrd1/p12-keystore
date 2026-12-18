@@ -28,7 +28,6 @@ impl Secret {
         self.key_type
     }
 
-    /// gets the local_key_id
     pub fn local_key_id(&self) -> &LocalKeyId {
         &self.local_key_id
     }
