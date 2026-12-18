@@ -28,7 +28,13 @@ impl Secret {
         self.key_type
     }
 
-    /// gets the local_key_id
+    /// Gets the local key ID.
+    ///
+    /// A secret key bag that carries no `localKeyId` attribute parses with the
+    /// marker id `0x30 0x30`, the two ASCII characters `00`, which is the id
+    /// OpenJDK assigns to such a bag in memory. A real id equal to those two
+    /// bytes cannot be told apart from a missing one. Writing the archive back
+    /// emits an explicit `localKeyId` attribute for a bag that had none.
     pub fn local_key_id(&self) -> &LocalKeyId {
         &self.local_key_id
     }

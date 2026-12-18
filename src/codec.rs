@@ -31,7 +31,7 @@ pub(crate) use crate::{
     Result,
     cert::Certificate,
     error::Error,
-    keychain::{PrivateKey, PrivateKeyChain},
+    keychain::{LocalKeyId, PrivateKey, PrivateKeyChain},
     keystore::{EncryptionAlgorithm, MacAlgorithm},
     oid,
     secret::{Secret, SecretKeyType},
@@ -44,6 +44,11 @@ pub(crate) use crate::archive::{
 
 pub(crate) const MAX_MAC_ITERATIONS: i32 = 1_000_000;
 const MAX_KDF_ITERATIONS: i32 = 1_000_000;
+
+// Marker local key id for a secret bag that carries none. RFC 7292 makes bag
+// attributes optional, and Java's PKCS12KeyStore keeps such a bag by
+// substituting its own id, so the key is retained instead of dropped.
+const SECRET_BAG_WITHOUT_LOCAL_KEY_ID: &str = "00";
 
 // Cap on scrypt effective memory cost (128 * N * r). 1 GiB.
 const MAX_SCRYPT_MEMORY_BYTES: u64 = 1 << 30;
@@ -351,14 +356,15 @@ fn parse_bags(bags: SafeContents, password: Password<'_>) -> Result<ParsedAuthSa
                 let secret_bag = SecretBag::from_bag_der(&bag.bag_value)?;
 
                 if let Ok(priv_key) = secret_bag.private_key_info(password) {
-                    if let Some(local_key_id) = local_key_id {
-                        let key = Secret {
-                            key_type: SecretKeyType::from_oid(&priv_key.algorithm.oid),
-                            key: priv_key.private_key.into_bytes().into(),
-                            local_key_id: local_key_id.into(),
-                        };
-                        secrets.push(ParsedSecret { friendly_name, key });
-                    }
+                    let local_key_id = local_key_id
+                        .map(LocalKeyId::from)
+                        .unwrap_or_else(|| LocalKeyId::from(SECRET_BAG_WITHOUT_LOCAL_KEY_ID));
+                    let key = Secret {
+                        key_type: SecretKeyType::from_oid(&priv_key.algorithm.oid),
+                        key: priv_key.private_key.into_bytes().into(),
+                        local_key_id,
+                    };
+                    secrets.push(ParsedSecret { friendly_name, key });
                 }
             }
             _ => {}
@@ -731,6 +737,201 @@ mod tests {
         let private_key_value = private_key_info.private_key.as_bytes();
         assert_eq!(secret.key(), private_key_value);
         assert_eq!(secret.key().len(), private_key_value.len());
+    }
+
+    #[test]
+    fn secret_bag_without_local_key_id_is_kept() {
+        use cms::cert::x509::attr::{Attribute, AttributeValue, Attributes};
+        let secret = Secret::builder(Aes).with_length(32).build().unwrap();
+        let bag = secret_to_safe_bag(
+            &secret,
+            EncryptionAlgorithm::PbeWithHmacSha256AndAes256,
+            "myKey",
+            1000,
+            TEST_STORE_PASSWORD,
+        )
+        .unwrap();
+
+        let mut friendly_only = der::asn1::SetOfVec::<AttributeValue>::new();
+        friendly_only
+            .insert(Any::from_der(&der::asn1::BmpString::from_utf8("myKey").unwrap().to_der().unwrap()).unwrap())
+            .unwrap();
+        let mut attrs = Attributes::new();
+        attrs
+            .insert(Attribute {
+                oid: crate::oid::FRIENDLY_NAME_OID,
+                values: friendly_only,
+            })
+            .unwrap();
+        let stripped = SafeBag {
+            bag_id: bag.bag_id,
+            bag_value: bag.bag_value.clone(),
+            bag_attributes: Some(attrs),
+        };
+
+        let stripped = SafeBag::from_der(&stripped.to_der().unwrap()).unwrap();
+        let with_id = SafeBag::from_der(&bag.to_der().unwrap()).unwrap();
+        let parsed = super::parse_bags(vec![stripped], TEST_STORE_PASSWORD.into()).unwrap();
+        assert_eq!(
+            parsed.secrets.len(),
+            1,
+            "a secret bag without a local key id must be kept"
+        );
+        assert_eq!(parsed.secrets[0].friendly_name.as_deref(), Some("myKey"));
+        assert_eq!(parsed.secrets[0].key.local_key_id.as_ref(), b"00");
+        assert_eq!(parsed.secrets[0].key.key(), secret.key());
+        assert_eq!(
+            super::parse_bags(vec![with_id], TEST_STORE_PASSWORD.into())
+                .unwrap()
+                .secrets
+                .len(),
+            1
+        );
+    }
+
+    fn stripped_secret_bag(secret: &Secret, friendly: &str) -> SafeBag {
+        use cms::cert::x509::attr::{Attribute, AttributeValue, Attributes};
+        let bag = secret_to_safe_bag(
+            secret,
+            EncryptionAlgorithm::PbeWithHmacSha256AndAes256,
+            friendly,
+            1000,
+            TEST_STORE_PASSWORD,
+        )
+        .unwrap();
+
+        let mut friendly_only = der::asn1::SetOfVec::<AttributeValue>::new();
+        friendly_only
+            .insert(Any::from_der(&der::asn1::BmpString::from_utf8(friendly).unwrap().to_der().unwrap()).unwrap())
+            .unwrap();
+        let mut attrs = Attributes::new();
+        attrs
+            .insert(Attribute {
+                oid: crate::oid::FRIENDLY_NAME_OID,
+                values: friendly_only,
+            })
+            .unwrap();
+
+        SafeBag {
+            bag_id: bag.bag_id,
+            bag_value: bag.bag_value,
+            bag_attributes: Some(attrs),
+        }
+    }
+
+    #[test]
+    fn two_secret_bags_without_local_key_id_are_both_kept() {
+        let first = Secret::builder(Aes).with_length(32).build().unwrap();
+        let second = Secret::builder(Aes).with_length(16).build().unwrap();
+        assert_ne!(first.key(), second.key());
+
+        let bags = vec![
+            SafeBag::from_der(&stripped_secret_bag(&first, "first").to_der().unwrap()).unwrap(),
+            SafeBag::from_der(&stripped_secret_bag(&second, "second").to_der().unwrap()).unwrap(),
+        ];
+        let parsed = super::parse_bags(bags, TEST_STORE_PASSWORD.into()).unwrap();
+
+        assert_eq!(parsed.secrets.len(), 2, "both keyless bags must be kept");
+        assert_eq!(parsed.secrets[0].key.key(), first.key());
+        assert_eq!(parsed.secrets[1].key.key(), second.key());
+        for secret in &parsed.secrets {
+            assert_eq!(secret.key.local_key_id.as_ref(), b"00");
+        }
+    }
+
+    #[test]
+    fn secret_bag_without_any_bag_attributes_is_kept() {
+        let secret = Secret::builder(Aes).with_length(32).build().unwrap();
+        let with_name = stripped_secret_bag(&secret, "unnamed");
+        let bare = SafeBag {
+            bag_id: with_name.bag_id,
+            bag_value: with_name.bag_value,
+            bag_attributes: None,
+        };
+        let bare = SafeBag::from_der(&bare.to_der().unwrap()).unwrap();
+
+        let parsed = super::parse_bags(vec![bare], TEST_STORE_PASSWORD.into()).unwrap();
+
+        assert_eq!(parsed.secrets.len(), 1, "a bag with no attributes must be kept");
+        assert_eq!(parsed.secrets[0].friendly_name, None);
+        assert_eq!(parsed.secrets[0].key.local_key_id.as_ref(), b"00");
+        assert_eq!(parsed.secrets[0].key.key(), secret.key());
+    }
+
+    #[test]
+    fn a_real_local_key_id_of_00_collides_with_the_marker() {
+        let marker = Secret::builder(Aes).with_length(32).build().unwrap();
+        let real = Secret::builder(Aes).with_length(16).build().unwrap();
+        let real = Secret {
+            key_type: real.key_type,
+            key: real.key().to_vec(),
+            local_key_id: crate::keychain::LocalKeyId(b"00".to_vec()),
+        };
+
+        let bags = vec![
+            SafeBag::from_der(&stripped_secret_bag(&marker, "marker").to_der().unwrap()).unwrap(),
+            SafeBag::from_der(
+                &secret_to_safe_bag(
+                    &real,
+                    EncryptionAlgorithm::PbeWithHmacSha256AndAes256,
+                    "real",
+                    1000,
+                    TEST_STORE_PASSWORD,
+                )
+                .unwrap()
+                .to_der()
+                .unwrap(),
+            )
+            .unwrap(),
+        ];
+        let parsed = super::parse_bags(bags, TEST_STORE_PASSWORD.into()).unwrap();
+
+        assert_eq!(parsed.secrets.len(), 2);
+        for secret in &parsed.secrets {
+            assert_eq!(
+                secret.key.local_key_id.as_ref(),
+                b"00",
+                "a synthesized marker and a real id of the same bytes cannot be told apart"
+            );
+        }
+    }
+
+    #[test]
+    fn writing_back_adds_an_explicit_local_key_id() {
+        let secret = Secret::builder(Aes).with_length(32).build().unwrap();
+        let bag = SafeBag::from_der(&stripped_secret_bag(&secret, "myKey").to_der().unwrap()).unwrap();
+        let parsed = super::parse_bags(vec![bag], TEST_STORE_PASSWORD.into()).unwrap();
+        let kept = &parsed.secrets[0];
+
+        let written = secret_to_safe_bag(
+            &kept.key,
+            EncryptionAlgorithm::PbeWithHmacSha256AndAes256,
+            kept.friendly_name.as_deref().unwrap_or("myKey"),
+            1000,
+            TEST_STORE_PASSWORD,
+        )
+        .unwrap();
+
+        let attrs = written.bag_attributes.as_ref().expect("attributes");
+        let mut found: Option<Vec<u8>> = None;
+        for attr in attrs.iter() {
+            if attr.oid == crate::oid::LOCAL_KEY_ID_OID {
+                let value = attr.values.iter().next().expect("one value");
+                found = Some(value.to_der().unwrap());
+            }
+        }
+        assert_eq!(
+            found.as_deref(),
+            Some([0x04, 0x02, 0x30, 0x30].as_slice()),
+            "a keyless bag gains an explicit local key id when it is written back, as an OCTET STRING holding 0x30 0x30"
+        );
+
+        let reparsed = super::parse_bags(
+            vec![SafeBag::from_der(&written.to_der().unwrap()).unwrap()],
+            TEST_STORE_PASSWORD.into(),
+        )
+        .unwrap();
+        assert_eq!(reparsed.secrets[0].key.local_key_id.as_ref(), b"00");
     }
 
     #[test]

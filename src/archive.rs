@@ -54,7 +54,11 @@ pub struct SecretBag {
 /// signatures, validity periods, or whether a certificate matches a key.
 ///
 /// As with [`crate::KeyStore`], unsupported bag types are ignored. Supported
-/// private key bags are retained even without a local key ID.
+/// private key bags are retained even without a local key ID. A secret key bag
+/// without one is retained too, carrying the marker id `0x30 0x30` (the ASCII
+/// characters `00`), the way Java's PKCS12KeyStore keeps such a bag in memory.
+/// Writing the archive back emits an explicit `localKeyId` attribute for a bag
+/// that had none, so a round trip adds an attribute that was not in the input.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Pkcs12Archive {
     /// Decoded private key bags.
