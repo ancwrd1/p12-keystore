@@ -75,9 +75,8 @@ impl KeyStore {
     /// Parse keystore from PKCS#12 data.
     ///
     /// Imported alias collisions are retained with `#2`, `#3`, etc. suffixes.
-    /// A secret key bag that carries no friendly name is imported under its
-    /// local key ID in hex, which is `3030` for a bag that carried no id at all
-    /// and therefore parses with the marker id `0x30 0x30`.
+    /// With no friendly name, the alias falls back to the hex of the local key ID.
+    /// For a bag that carried no ID, the fallback alias is `3030` (`0x30 0x30`).
     /// Use [`Pkcs12Archive`] to inspect certificate bags before policy-based
     /// linking and filtering, including duplicates and unrelated certificates.
     pub fn from_pkcs12(data: &[u8], password: &str, policy: Pkcs12ImportPolicy) -> Result<Self> {
