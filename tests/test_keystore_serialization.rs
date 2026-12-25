@@ -1,4 +1,6 @@
 use p12_keystore::{EncryptionAlgorithm, KeyStore, MacAlgorithm, Pkcs12ImportPolicy};
+#[cfg(feature = "pbes1")]
+use p12_keystore::{Pkcs12Limits, error::Error};
 
 const PBES1_KEYSTORE: &[u8] = include_bytes!("../tests/assets/pbes1-keystore.p12");
 const PBES2_KEYSTORE: &[u8] = include_bytes!("../tests/assets/pbes2-keystore.p12");
@@ -253,4 +255,26 @@ fn test_rfc_empty_password_round_trip() {
     let data = keystore.writer("").write().unwrap();
     let keystore = KeyStore::from_pkcs12(&data, "", Pkcs12ImportPolicy::Strict).unwrap();
     assert!(keystore.private_key_chain().is_some());
+}
+
+#[cfg(feature = "pbes1")]
+#[test]
+fn both_empty_password_attempts_share_the_limits() {
+    let import = |cost| {
+        KeyStore::from_pkcs12_with_limits(
+            ZERO_LENGTH_PASSWORD_KEYSTORE,
+            "",
+            Pkcs12ImportPolicy::Strict,
+            &Pkcs12Limits::default().max_kdf_cost(cost),
+        )
+    };
+
+    // One MAC iteration in each attempt, then 2,048 iterations of RC2 and of
+    // Triple DES (charged 1.5 times) in the second.
+    let cost = 2 + 2048 + 3072;
+    assert_eq!(import(cost).unwrap().entries_len(), 1);
+    // The error of the second attempt is reported, not the MAC error of the first.
+    for cost in [0, 1, cost - 1] {
+        assert!(matches!(import(cost), Err(Error::InvalidParameters)));
+    }
 }

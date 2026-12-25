@@ -8,6 +8,7 @@ use crate::{
     Certificate, LocalKeyId, PrivateKey, Result,
     codec::{self, Password},
     error::Error,
+    limits::{KdfBudget, Pkcs12Limits},
     oid,
     secret::Secret,
 };
@@ -81,20 +82,33 @@ impl Pkcs12Archive {
     /// password instead. When `password` is empty and the archive cannot be
     /// decoded with the RFC form, the zero-length form is tried once, as OpenSSL
     /// and Java do. Non-empty passwords are not affected.
+    ///
+    /// The default [`Pkcs12Limits`] apply. Use [`Self::from_pkcs12_with_limits`]
+    /// to change them.
     pub fn from_pkcs12(data: &[u8], password: &str) -> Result<Self> {
-        match Self::decode(data, Password::Text(password)) {
-            Err(err) if password.is_empty() => Self::decode(data, Password::ZeroLength).map_err(|_| err),
+        Self::from_pkcs12_with_limits(data, password, &Pkcs12Limits::default())
+    }
+
+    /// Decode a PKCS#12 archive like [`Self::from_pkcs12`], with the given limits
+    /// on the work done.
+    pub fn from_pkcs12_with_limits(data: &[u8], password: &str, limits: &Pkcs12Limits) -> Result<Self> {
+        let mut budget = KdfBudget::new(limits);
+        match Self::decode(data, Password::Text(password), &mut budget) {
+            Err(err) if password.is_empty() && !budget.exceeded() => {
+                Self::decode(data, Password::ZeroLength, &mut budget)
+                    .map_err(|retry_err| if budget.exceeded() { retry_err } else { err })
+            }
             result => result,
         }
     }
 
-    fn decode(data: &[u8], password: Password<'_>) -> Result<Self> {
+    fn decode(data: &[u8], password: Password<'_>, budget: &mut KdfBudget) -> Result<Self> {
         let pfx = Pfx::from_der(data)?;
         if pfx.version != Version::V3 {
             return Err(Error::InvalidVersion);
         }
         if let Some(mac_data) = pfx.mac_data {
-            codec::verify_mac(&mac_data, password, pfx.auth_safe.content.value())?;
+            codec::verify_mac(&mac_data, password, pfx.auth_safe.content.value(), budget)?;
         }
         let safes: AuthenticatedSafe = if pfx.auth_safe.content_type == oid::CONTENT_TYPE_DATA_OID {
             AuthenticatedSafe::from_der(&OctetString::from_der(&pfx.auth_safe.content.to_der()?)?.into_bytes())?
@@ -103,7 +117,7 @@ impl Pkcs12Archive {
         };
         let mut archive = Self::default();
         for safe in safes {
-            let decoded = codec::parse_auth_safe(&safe, password)?;
+            let decoded = codec::parse_auth_safe(&safe, password, budget)?;
             archive.keys.extend(decoded.keys);
             archive.certs.extend(decoded.certs);
             archive.secrets.extend(decoded.secrets);

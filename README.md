@@ -37,6 +37,12 @@ present and decrypts supported bags; certificate validation is left to callers.
 instead of overwriting imported entries. Its `Strict` policy still filters
 unmatched keys and untrusted certificates as before.
 
+The key derivation work done for one file is limited, because the file chooses
+its own parameters. Files that exceed the default are rejected with
+`Error::InvalidParameters`. Use `from_pkcs12_with_limits` with `Pkcs12Limits` to
+lower the limit or refuse scrypt for untrusted files, or to raise it for large
+stores.
+
 Usage example:
 
 ```rust,no_run
@@ -62,6 +68,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 ## License
 

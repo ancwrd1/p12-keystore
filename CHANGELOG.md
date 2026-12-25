@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-25
+
+### Added
+
+- `Pkcs12Limits`, with `KeyStore::from_pkcs12_with_limits` and `Pkcs12Archive::from_pkcs12_with_limits`,
+  to change the total key derivation cost accepted for a file or to refuse scrypt.
+- Security policy (`SECURITY.md`).
+
+### Fixed
+
+- Secret key bags without a local key ID are imported instead of being dropped. They get the marker ID `0x30 0x30`,
+  as in Java, and writing the store back adds it as an explicit `localKeyId` attribute (#18).
+
+### Security
+
+- Limit the total key derivation cost of a file. The limits added in 0.3.2 apply to each encrypted part, so a small
+  file with many parts, or with one expensive scrypt part, could keep the importer busy for a long time. By default
+  a file may now cost about 10,000,000 PBKDF2 iterations in total; beyond that it is rejected with
+  `Error::InvalidParameters`. This also rejects some files that were accepted before, such as those using scrypt with
+  N=2^20 and r=8, and stores with about 1,000 or more keys and secrets at 10,000 iterations each. Raise
+  `Pkcs12Limits::max_kdf_cost` to load them.
+
 ## [0.4.3] - 2026-12-13
 
 ### Fixed
@@ -120,7 +142,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial release.
 
-[Unreleased]: https://github.com/ancwrd1/p12-keystore/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/ancwrd1/p12-keystore/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/ancwrd1/p12-keystore/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/ancwrd1/p12-keystore/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ancwrd1/p12-keystore/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ancwrd1/p12-keystore/compare/v0.4.0...v0.4.1

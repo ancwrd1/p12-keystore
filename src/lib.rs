@@ -29,6 +29,7 @@ mod codec;
 pub mod error;
 mod keychain;
 mod keystore;
+mod limits;
 mod oid;
 #[cfg(feature = "pbes1")]
 mod pbes1;
@@ -42,5 +43,7 @@ pub type Result<T> = std::result::Result<T, error::Error>;
 pub use cert::Certificate;
 pub use keychain::{LocalKeyId, PrivateKey, PrivateKeyChain};
 pub use keystore::{EncryptionAlgorithm, KeyStore, KeyStoreEntry, MacAlgorithm, Pkcs12ImportPolicy, Pkcs12Writer};
+
+pub use limits::Pkcs12Limits;
 
 pub use archive::{CertificateBag, Pkcs12Archive, PrivateKeyBag, SecretBag};

@@ -11,6 +11,7 @@ use crate::{
     cert::Certificate,
     codec::{self, secret_to_safe_bag},
     keychain::PrivateKeyChain,
+    limits::Pkcs12Limits,
     oid,
     secret::Secret,
 };
@@ -79,12 +80,26 @@ impl KeyStore {
     /// For a bag that carried no ID, the fallback alias is `3030` (`0x30 0x30`).
     /// Use [`Pkcs12Archive`] to inspect certificate bags before policy-based
     /// linking and filtering, including duplicates and unrelated certificates.
+    ///
+    /// The default [`Pkcs12Limits`] apply. Use [`Self::from_pkcs12_with_limits`]
+    /// to change them.
     pub fn from_pkcs12(data: &[u8], password: &str, policy: Pkcs12ImportPolicy) -> Result<Self> {
+        Self::from_pkcs12_with_limits(data, password, policy, &Pkcs12Limits::default())
+    }
+
+    /// Parse keystore from PKCS#12 data like [`Self::from_pkcs12`], with the
+    /// given limits on the work done.
+    pub fn from_pkcs12_with_limits(
+        data: &[u8],
+        password: &str,
+        policy: Pkcs12ImportPolicy,
+        limits: &Pkcs12Limits,
+    ) -> Result<Self> {
         let Pkcs12Archive {
             keys: parsed_keys,
             certs: parsed_certs,
             secrets: parsed_secrets,
-        } = Pkcs12Archive::from_pkcs12(data, password)?;
+        } = Pkcs12Archive::from_pkcs12_with_limits(data, password, limits)?;
         let mut keystore = Self::new();
 
         for key in parsed_keys {
@@ -451,6 +466,7 @@ mod tests {
     use super::*;
     use crate::{
         EncryptionAlgorithm, MacAlgorithm, Pkcs12ImportPolicy,
+        error::Error,
         oid::FRIENDLY_NAME_OID,
         secret::{Secret, SecretKeyType::Aes},
     };
@@ -567,5 +583,67 @@ mod tests {
         assert_eq!(imported[1].0, "3030#2");
         assert_eq!(imported[0].1.key(), first.key());
         assert_eq!(imported[1].1.key(), second.key());
+    }
+
+    /// Replace the encryption parameters of a secret bag, leaving a ciphertext
+    /// that does not decrypt with them.
+    fn with_kdf(bag: SafeBag, kdf: pkcs5::scrypt::Params) -> SafeBag {
+        let params = pkcs5::pbes2::Parameters::generate_scrypt_aes256cbc(kdf, &[1; 16], [2; 16]).unwrap();
+        let mut secret = codec::SecretBag::from_der(&bag.bag_value).unwrap();
+        let mut info =
+            pkcs12::pbe_params::EncryptedPrivateKeyInfo::from_der(secret.encrypted_private_key_info.as_bytes())
+                .unwrap();
+        info.encryption_algorithm.parameters = Some(Any::from_der(&params.to_der().unwrap()).unwrap());
+        secret.encrypted_private_key_info = OctetString::new(info.to_der().unwrap()).unwrap();
+        SafeBag {
+            bag_value: secret.to_der().unwrap(),
+            ..bag
+        }
+    }
+
+    fn import(data: &[u8], limits: Pkcs12Limits) -> Result<KeyStore> {
+        KeyStore::from_pkcs12_with_limits(data, PASSWORD, Pkcs12ImportPolicy::Strict, &limits)
+    }
+
+    #[test]
+    fn kdf_cost_is_limited_for_the_whole_file() {
+        let secret = Secret::builder(Aes).with_length(32).build().unwrap();
+        let data = pfx(vec![secret_bag(&secret, Some("a")), secret_bag(&secret, Some("b"))]);
+
+        // 10,000 MAC iterations and 1,000 for each bag.
+        let store = import(&data, Pkcs12Limits::default().max_kdf_cost(12_000)).unwrap();
+        assert_eq!(store.entries_len(), 2);
+
+        // Running out in the last bag is an error, not an incomplete store.
+        let result = import(&data, Pkcs12Limits::default().max_kdf_cost(11_999));
+        assert!(matches!(result, Err(Error::InvalidParameters)));
+    }
+
+    #[test]
+    fn default_limits_reject_expensive_scrypt() {
+        let secret = Secret::builder(Aes).with_length(32).build().unwrap();
+        // Within the limits for one derivation: 1 GiB and p = 16.
+        let kdf = pkcs5::scrypt::Params::new(20, 8, 16).unwrap();
+        let data = pfx(vec![with_kdf(secret_bag(&secret, None), kdf)]);
+
+        let result = import(&data, Pkcs12Limits::default());
+        assert!(matches!(result, Err(Error::InvalidParameters)));
+    }
+
+    #[test]
+    fn scrypt_can_be_refused() {
+        let secret = Secret::builder(Aes).with_length(32).build().unwrap();
+        let kdf = pkcs5::scrypt::Params::new(4, 8, 1).unwrap();
+        let data = pfx(vec![
+            with_kdf(secret_bag(&secret, Some("junk")), kdf),
+            secret_bag(&secret, Some("good")),
+        ]);
+
+        // Within the limits, a bag that does not decrypt is still skipped.
+        let store = import(&data, Pkcs12Limits::default()).unwrap();
+        assert_eq!(store.entries_len(), 1);
+
+        let result = import(&data, Pkcs12Limits::default().allow_scrypt(false));
+        assert!(matches!(result, Err(Error::InvalidParameters)));
     }
 }
