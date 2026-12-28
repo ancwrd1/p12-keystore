@@ -258,6 +258,15 @@ fn test_keystore_create_secret() {
 }
 
 #[test]
+fn test_keystore_secret_alias_outside_bmp_is_an_error() {
+    let mut keystore = KeyStore::new();
+    let secret = Secret::builder(SecretKeyType::Aes).with_length(24).build().unwrap();
+    // The alias is written as a BMPString, which cannot represent this character.
+    keystore.add_entry("alias🔑", KeyStoreEntry::Secret(secret));
+    assert!(keystore.writer("welcome1").write().is_err());
+}
+
+#[test]
 fn test_keystore_create_private_key_chain() {
     let mut keystore = KeyStore::new();
     let keychain = PrivateKeyChain::new(
