@@ -128,10 +128,18 @@ impl KeyStore {
                 let mut certs = vec![entry.cert.clone()];
                 let leaf_cert = &entry.cert;
 
-                while let Some(issuer) = parsed_certs
-                    .iter()
-                    .find(|c| c.cert.subject == entry.cert.issuer && !c.trusted)
-                {
+                loop {
+                    let mut issuers = parsed_certs
+                        .iter()
+                        .filter(|c| c.cert.subject == entry.cert.issuer && !c.trusted);
+                    // A renewed CA can be present with several keys under the same name.
+                    let Some(issuer) = issuers
+                        .clone()
+                        .find(|c| entry.cert.has_authority_key_of(&c.cert))
+                        .or_else(|| issuers.next())
+                    else {
+                        break;
+                    };
                     // prevent infinite loop in case of cycle certificate chains
                     if certs.contains(&issuer.cert) {
                         break;

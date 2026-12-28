@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Writing a keystore returns an error when a secret key cannot be encoded, for example because its alias contains
   characters outside of the BMP. The secret key used to be left out of the file without an error.
+- When several CA certificates have the same subject, for example after a CA was renewed with a new key, the one that
+  matches the authority key identifier is added to the certificate chain, instead of the first one in the file.
 
 ## [0.4.4] - 2026-12-25
 
