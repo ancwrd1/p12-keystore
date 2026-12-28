@@ -126,3 +126,22 @@ fn explicit_certificate_aliases_still_require_bmp_characters() {
     store.add_entry("alias🔑", KeyStoreEntry::Certificate(archive.certs[0].cert.clone()));
     assert!(store.writer("password").write().is_err());
 }
+
+// OpenSSL-generated leaf and two CA certificates with the same subject and different keys.
+// The leaf is signed by the second one. The disposable fixture password is "fixture-password".
+// To regenerate all fixture keys and certificates:
+// python3 tests/assets/generate-renewed-ca-chain.py
+const RENEWED_CA_CHAIN: &[u8] = include_bytes!("assets/renewed-ca-chain.p12");
+
+#[test]
+fn chain_uses_the_issuer_that_matches_the_authority_key_identifier() {
+    let archive = Pkcs12Archive::from_pkcs12(RENEWED_CA_CHAIN, "fixture-password").unwrap();
+    let [leaf, old_ca, new_ca] = archive.certs.as_slice() else {
+        panic!("expected three certificates");
+    };
+    assert_eq!(old_ca.cert.subject(), new_ca.cert.subject());
+
+    let store = KeyStore::from_pkcs12(RENEWED_CA_CHAIN, "fixture-password", Pkcs12ImportPolicy::Strict).unwrap();
+    let (_, chain) = store.private_key_chain().unwrap();
+    assert_eq!(chain.certs(), [leaf.cert.clone(), new_ca.cert.clone()]);
+}
