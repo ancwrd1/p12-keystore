@@ -410,28 +410,21 @@ impl Pkcs12Writer<'_, '_> {
 
         let mut safes = vec![certs_safe, keys_safe];
 
-        let secrets = self
-            .keystore
-            .entries
-            .iter()
-            .filter_map(|(alias, entry)| match entry {
-                KeyStoreEntry::PrivateKeyChain(_) => None,
-                KeyStoreEntry::Certificate(_) => None,
-                KeyStoreEntry::Secret(secret) => {
-                    let bag = secret_to_safe_bag(
-                        secret,
-                        self.encryption_algorithm,
-                        alias,
-                        self.encryption_iterations as i32,
-                        self.password,
-                    );
-                    Some(bag)
-                }
-            })
-            .flatten();
+        let secrets = self.keystore.entries.iter().filter_map(|(alias, entry)| match entry {
+            KeyStoreEntry::PrivateKeyChain(_) => None,
+            KeyStoreEntry::Certificate(_) => None,
+            KeyStoreEntry::Secret(secret) => Some((alias, secret)),
+        });
 
-        for secret in secrets {
-            safes.push(codec::key_bags_to_auth_safe(vec![secret])?)
+        for (alias, secret) in secrets {
+            let bag = secret_to_safe_bag(
+                secret,
+                self.encryption_algorithm,
+                alias,
+                self.encryption_iterations as i32,
+                self.password,
+            )?;
+            safes.push(codec::key_bags_to_auth_safe(vec![bag])?);
         }
 
         let safe_bags = OctetString::new(safes.to_der()?)?;
