@@ -25,6 +25,7 @@ define_oids! {
     { ORACLE_TRUSTED_KEY_USAGE_OID, "2.16.840.1.113894.746875.1.1", "Oracle trusted key usage extension" },
     { ANY_EXTENDED_USAGE_OID, "2.5.29.37.0", "Any extended key usage" },
     { PBES2_OID, "1.2.840.113549.1.5.13", "PKCS#5 PBES2 encryption scheme" },
+    { PBMAC1_OID, "1.2.840.113549.1.5.14", "PKCS#5 PBMAC1 message authentication scheme" },
     { SHA1_OID, "1.3.14.3.2.26", "SHA-1 hash algorithm" },
     { SHA224_OID, "2.16.840.1.101.3.4.2.4", "SHA-224 hash algorithm" },
     { SHA256_OID, "2.16.840.1.101.3.4.2.1", "SHA-256 hash algorithm" },
@@ -51,6 +52,8 @@ define_oids! {
     { HMAC_SHA256_KEY_OID, "1.2.840.113549.2.9", "HMAC with SHA-256" },
     { HMAC_SHA384_KEY_OID, "1.2.840.113549.2.10", "HMAC with SHA-384" },
     { HMAC_SHA512_KEY_OID, "1.2.840.113549.2.11", "HMAC with SHA-512" },
+    { HMAC_SHA512_224_KEY_OID, "1.2.840.113549.2.12", "HMAC with SHA-512/224" },
+    { HMAC_SHA512_256_KEY_OID, "1.2.840.113549.2.13", "HMAC with SHA-512/256" },
     { CAMELIA_KEY_OID, "1.2.392.200011.61.1.1.1.4", "Camellia encryption algorithm" },
 }
 

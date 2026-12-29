@@ -18,7 +18,7 @@ const SCRYPT_COST_FACTOR: u64 = 3;
 /// * PBKDF2: the iteration count, multiplied by the number of hash outputs needed for the key;
 /// * scrypt: `3 * N * r * p`;
 /// * PBES1: 1.5 times the iteration count for Triple DES, and the iteration count for RC2;
-/// * MAC: the iteration count.
+/// * MAC: the iteration count, and for PBMAC1 the same as PBKDF2.
 ///
 /// When an empty password is tried in both of its encodings, the two attempts
 /// share one limit. An archive that exceeds a limit is rejected with
@@ -116,21 +116,23 @@ impl KdfBudget {
         )
     }
 
+    pub(crate) fn charge_pbkdf2(&mut self, params: &pbes2::Pbkdf2Params, key_size: usize) -> Result<()> {
+        let output_size = match params.prf {
+            pbes2::Pbkdf2Prf::HmacWithSha1 => 20,
+            pbes2::Pbkdf2Prf::HmacWithSha224 => 28,
+            pbes2::Pbkdf2Prf::HmacWithSha256 => 32,
+            pbes2::Pbkdf2Prf::HmacWithSha384 => 48,
+            pbes2::Pbkdf2Prf::HmacWithSha512 => 64,
+            // Assume the smallest output for a PRF added later.
+            _ => 20,
+        };
+        let blocks = key_size.div_ceil(output_size) as u64;
+        self.charge(u64::from(params.iteration_count).saturating_mul(blocks))
+    }
+
     pub(crate) fn charge_pbes2(&mut self, params: &pbes2::Parameters) -> Result<()> {
         match &params.kdf {
-            pbes2::Kdf::Pbkdf2(pbkdf2) => {
-                let output_size = match pbkdf2.prf {
-                    pbes2::Pbkdf2Prf::HmacWithSha1 => 20,
-                    pbes2::Pbkdf2Prf::HmacWithSha224 => 28,
-                    pbes2::Pbkdf2Prf::HmacWithSha256 => 32,
-                    pbes2::Pbkdf2Prf::HmacWithSha384 => 48,
-                    pbes2::Pbkdf2Prf::HmacWithSha512 => 64,
-                    // Assume the smallest output for a PRF added later.
-                    _ => 20,
-                };
-                let blocks = params.encryption.key_size().div_ceil(output_size) as u64;
-                self.charge(u64::from(pbkdf2.iteration_count).saturating_mul(blocks))
-            }
+            pbes2::Kdf::Pbkdf2(pbkdf2) => self.charge_pbkdf2(pbkdf2, params.encryption.key_size()),
             pbes2::Kdf::Scrypt(_) if !self.allow_scrypt => self.refuse(),
             pbes2::Kdf::Scrypt(scrypt) => self.charge(
                 scrypt
