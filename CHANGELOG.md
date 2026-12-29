@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Files with a PBMAC1 MAC (RFC 9879), as written by `openssl pkcs12 -export -pbmac1_pbkdf2`, can be read. PBKDF2 and
+  HMAC with the SHA-2 hashes are supported.
+
 ### Fixed
 
 - Writing a keystore returns an error when a secret key cannot be encoded, for example because its alias contains

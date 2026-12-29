@@ -17,6 +17,7 @@ Features:
 * Support for 'truststores' with only CA root certificates
 * Modern and legacy encryption schemes
 * Able to read and write Java-compatible keystores
+* Able to read keystores with a PBMAC1 MAC (RFC 9879)
 * Support for secret keys and generation of secret keys compatible to Java
 
 Limitations:

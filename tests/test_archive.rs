@@ -1,4 +1,4 @@
-use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12Archive, Pkcs12ImportPolicy, PrivateKeyChain};
+use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12Archive, Pkcs12ImportPolicy, PrivateKeyChain, error::Error};
 
 const FIXTURE: &[u8] = include_bytes!("assets/clear_twocert.p12");
 
@@ -77,6 +77,21 @@ fn archive_rejects_bad_passwords_and_modified_macs() {
     let last = damaged.len() - 1;
     damaged[last] ^= 1;
     assert!(Pkcs12Archive::from_pkcs12(&damaged, "correct").is_err());
+}
+
+// Written by OpenSSL with a disposable P-256 key:
+// openssl pkcs12 -export -name pbmac1 -pbmac1_pbkdf2 -pbmac1_pbkdf2_md sha512 -macalg sha256
+const PBMAC1_KEYSTORE: &[u8] = include_bytes!("assets/pbmac1-keystore.p12");
+
+#[test]
+fn archive_with_a_pbmac1_mac_is_verified() {
+    // PBMAC1 takes the password in UTF-8.
+    let archive = Pkcs12Archive::from_pkcs12(PBMAC1_KEYSTORE, "pässwörd").unwrap();
+    assert_eq!(archive.keys.len(), 1);
+    assert_eq!(archive.certs.len(), 1);
+
+    let result = Pkcs12Archive::from_pkcs12(PBMAC1_KEYSTORE, "password");
+    assert!(matches!(result, Err(Error::MacError(_))));
 }
 
 // OpenSSL-generated P-256 leaf and CA with subjects Leaf🔑 and Issuer🚀.

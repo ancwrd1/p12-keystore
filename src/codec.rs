@@ -12,6 +12,7 @@ use der::{
     asn1::{BmpString, ContextSpecific, ObjectIdentifier, OctetString, OctetStringRef, SetOfVec},
 };
 use hmac::{KeyInit, Mac};
+use pbkdf2::pbkdf2_hmac;
 use pkcs5::pbes2;
 use pkcs12::{
     CertBag, DigestInfo, MacData, kdf,
@@ -56,6 +57,16 @@ const MAX_SCRYPT_MEMORY_BYTES: u64 = 1 << 30;
 
 // Cap on scrypt parallelism p.
 const MAX_SCRYPT_PARALLELISM: u16 = 16;
+
+// Smallest PBMAC1 key that is accepted, as recommended in RFC 9879 section 9.
+const MIN_PBMAC1_KEY_LEN: u16 = 20;
+
+/// PBMAC1-params (RFC 8018 A.5)
+#[derive(Clone, Debug, PartialEq, Eq, Sequence)]
+struct Pbmac1Params {
+    key_derivation_func: pbes2::Kdf,
+    message_auth_scheme: AlgorithmIdentifierOwned,
+}
 
 fn scrypt_within_limits(params: &pkcs5::pbes2::ScryptParams) -> bool {
     if params.parallelization > MAX_SCRYPT_PARALLELISM {
@@ -152,6 +163,9 @@ pub(crate) fn verify_mac(
     data: &[u8],
     budget: &mut KdfBudget,
 ) -> Result<()> {
+    if mac_data.mac.algorithm.oid == oid::PBMAC1_OID {
+        return verify_pbmac1(mac_data, password, data, budget);
+    }
     if mac_data.iterations > MAX_MAC_ITERATIONS {
         return Err(Error::InvalidParameters);
     }
@@ -167,6 +181,53 @@ pub(crate) fn verify_mac(
         oid::SHA512_256_OID => verify_traditional_mac!(Sha512_256, mac_data, password, data),
         _ => Err(Error::UnsupportedEncryptionScheme),
     }
+}
+
+/// Verify a PBMAC1 MAC (RFC 9879). The salt and the iteration count are those in
+/// the PBMAC1 parameters; the ones in `MacData` have to be ignored.
+fn verify_pbmac1(mac_data: &MacData, password: Password<'_>, data: &[u8], budget: &mut KdfBudget) -> Result<()> {
+    let params = mac_data.mac.algorithm.parameters.as_ref();
+    let params = Pbmac1Params::from_der(&params.ok_or(Error::InvalidParameters)?.to_der()?)?;
+
+    let pbes2::Kdf::Pbkdf2(kdf) = &params.key_derivation_func else {
+        return Err(Error::UnsupportedMacAlgorithm);
+    };
+    if kdf.iteration_count == 0 || kdf.iteration_count > MAX_MAC_ITERATIONS as u32 {
+        return Err(Error::InvalidParameters);
+    }
+    // Files without a key length must be rejected.
+    let key_len = match kdf.key_length {
+        Some(len) if len >= MIN_PBMAC1_KEY_LEN => usize::from(len),
+        _ => return Err(Error::InvalidParameters),
+    };
+    budget.charge_pbkdf2(kdf, key_len)?;
+
+    let mut key = vec![0; key_len];
+    let (password, salt, rounds) = (password.as_utf8(), kdf.salt.as_ref(), kdf.iteration_count);
+    match kdf.prf {
+        pbes2::Pbkdf2Prf::HmacWithSha224 => pbkdf2_hmac::<Sha224>(password, salt, rounds, &mut key),
+        pbes2::Pbkdf2Prf::HmacWithSha256 => pbkdf2_hmac::<Sha256>(password, salt, rounds, &mut key),
+        pbes2::Pbkdf2Prf::HmacWithSha384 => pbkdf2_hmac::<Sha384>(password, salt, rounds, &mut key),
+        pbes2::Pbkdf2Prf::HmacWithSha512 => pbkdf2_hmac::<Sha512>(password, salt, rounds, &mut key),
+        _ => return Err(Error::UnsupportedMacAlgorithm),
+    }
+
+    let digest = mac_data.mac.digest.as_bytes();
+    match params.message_auth_scheme.oid {
+        oid::HMAC_SHA224_KEY_OID => verify_hmac::<hmac::Hmac<Sha224>>(&key, data, digest),
+        oid::HMAC_SHA256_KEY_OID => verify_hmac::<hmac::Hmac<Sha256>>(&key, data, digest),
+        oid::HMAC_SHA384_KEY_OID => verify_hmac::<hmac::Hmac<Sha384>>(&key, data, digest),
+        oid::HMAC_SHA512_KEY_OID => verify_hmac::<hmac::Hmac<Sha512>>(&key, data, digest),
+        oid::HMAC_SHA512_224_KEY_OID => verify_hmac::<hmac::Hmac<Sha512_224>>(&key, data, digest),
+        oid::HMAC_SHA512_256_KEY_OID => verify_hmac::<hmac::Hmac<Sha512_256>>(&key, data, digest),
+        _ => Err(Error::UnsupportedMacAlgorithm),
+    }
+}
+
+fn verify_hmac<M: Mac + KeyInit>(key: &[u8], data: &[u8], digest: &[u8]) -> Result<()> {
+    let mut mac = <M as KeyInit>::new_from_slice(key).map_err(|_| Error::InvalidLength)?;
+    mac.update(data);
+    Ok(mac.verify_slice(digest)?)
 }
 
 pub(crate) fn parse_auth_safe(
@@ -673,10 +734,10 @@ mod tests {
 
     use crate::{
         EncryptionAlgorithm, MacAlgorithm,
-        codec::{SecretBag, compute_mac, secret_to_safe_bag, verify_mac},
+        codec::{AlgorithmIdentifierOwned, MacData, SecretBag, compute_mac, secret_to_safe_bag, verify_mac},
         error::Error,
         limits::{KdfBudget, Pkcs12Limits},
-        oid::BLOWFISH_KEY_OID,
+        oid::{self, BLOWFISH_KEY_OID},
         secret::{Secret, SecretKeyType::Aes},
     };
 
@@ -1000,6 +1061,68 @@ mod tests {
         let result = verify_mac(&mac, TEST_STORE_PASSWORD.into(), data, &mut budget());
 
         assert!(matches!(result, Err(Error::InvalidParameters)));
+    }
+
+    // MAC with PBMAC1 parameters and a digest that never matches.
+    fn pbmac1(tamper: impl FnOnce(&mut pkcs5::pbes2::Pbkdf2Params, &mut der::oid::ObjectIdentifier)) -> MacData {
+        let mut kdf = pkcs5::pbes2::Pbkdf2Params::hmac_sha256(1000, &[0x5a; 8]).unwrap();
+        kdf.key_length = Some(32);
+        let mut hmac = oid::HMAC_SHA256_KEY_OID;
+        tamper(&mut kdf, &mut hmac);
+
+        let params = super::Pbmac1Params {
+            key_derivation_func: kdf.into(),
+            message_auth_scheme: AlgorithmIdentifierOwned {
+                oid: hmac,
+                parameters: None,
+            },
+        };
+        let mut mac = compute_mac(b"", MacAlgorithm::HmacSha256, 1, "").unwrap();
+        mac.mac.algorithm = AlgorithmIdentifierOwned {
+            oid: oid::PBMAC1_OID,
+            parameters: Some(Any::from_der(&params.to_der().unwrap()).unwrap()),
+        };
+        mac
+    }
+
+    fn verify_pbmac1(mac: &MacData) -> Error {
+        verify_mac(mac, TEST_STORE_PASSWORD.into(), b"data", &mut budget()).unwrap_err()
+    }
+
+    #[test]
+    fn pbmac1_rejects_invalid_parameters() {
+        assert!(matches!(verify_pbmac1(&pbmac1(|_, _| ())), Error::MacError(_)));
+
+        for key_length in [None, Some(0), Some(19)] {
+            let mac = pbmac1(|kdf, _| kdf.key_length = key_length);
+            assert!(matches!(verify_pbmac1(&mac), Error::InvalidParameters));
+        }
+        for iterations in [0, super::MAX_MAC_ITERATIONS as u32 + 1] {
+            let mac = pbmac1(|kdf, _| kdf.iteration_count = iterations);
+            assert!(matches!(verify_pbmac1(&mac), Error::InvalidParameters));
+        }
+
+        let mac = pbmac1(|kdf, _| kdf.prf = pkcs5::pbes2::Pbkdf2Prf::HmacWithSha1);
+        assert!(matches!(verify_pbmac1(&mac), Error::UnsupportedMacAlgorithm));
+        let mac = pbmac1(|_, hmac| *hmac = oid::HMAC_SHA1_KEY_OID);
+        assert!(matches!(verify_pbmac1(&mac), Error::UnsupportedMacAlgorithm));
+
+        let mut mac = pbmac1(|_, _| ());
+        mac.mac.algorithm.parameters = None;
+        assert!(matches!(verify_pbmac1(&mac), Error::InvalidParameters));
+    }
+
+    #[test]
+    fn pbmac1_is_charged_by_its_own_parameters() {
+        // A 64-byte key takes two SHA-256 outputs.
+        let mut mac = pbmac1(|kdf, _| kdf.key_length = Some(64));
+        mac.iterations = i32::MAX;
+        let verify = |cost| {
+            let mut budget = KdfBudget::new(&Pkcs12Limits::default().max_kdf_cost(cost));
+            verify_mac(&mac, TEST_STORE_PASSWORD.into(), b"data", &mut budget).unwrap_err()
+        };
+        assert!(matches!(verify(2000), Error::MacError(_)));
+        assert!(matches!(verify(1999), Error::InvalidParameters));
     }
 
     #[test]
